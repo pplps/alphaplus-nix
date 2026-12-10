@@ -1,0 +1,72 @@
+name: build-uboot
+
+# 只重编 U-Boot (boot.img)，用于 env 打补丁后的快速验证。
+# 触发：Actions -> build-uboot -> Run workflow
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-boot:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v30
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+
+      - name: Patch u-boot env
+        run: |
+          set -euo pipefail
+          git clone --depth 1 -b alphaplus-v2026.10 https://github.com/YUeH885/u-boot.git /tmp/u-boot
+          cd /tmp/u-boot
+
+          # 1) /boot 指向闲置的 product_b（ABL 槽位固定在 a，product_b 不会被 Android 使用）
+          sed -i 's|part number scsi 0 product_a part_num|part number scsi 0 product_b part_num|' board/qualcomm/lm-g820n.env
+
+          # 2) restore_pstore 读 pstore 失败时不再阻断引导（&& -> ;）
+          sed -i 's|&& run restore_pstore && \\|; run restore_pstore; \\|' board/qualcomm/lm-g820n.env
+
+          echo "----- 改后的 env -----"
+          grep -n -A2 '^restore_pstore' board/qualcomm/lm-g820n.env
+          echo "-----"
+          grep -n -A1 '^prepare_linux_ufs' board/qualcomm/lm-g820n.env
+          echo "----- 校验 -----"
+          # product_a 必须彻底消失
+          test "$(grep -c 'product_a' board/qualcomm/lm-g820n.env || true)" = "0" && echo "OK: product_a 已无残留"
+          # prepare_linux_ufs 里不能再有 && run restore_pstore &&
+          ! grep -q '&& run restore_pstore &&' board/qualcomm/lm-g820n.env && echo "OK: restore_pstore 不再阻断引导"
+
+          git config user.email "ci@local"
+          git config user.name "ci"
+          git add -A
+          git commit -m "env: product_b + restore_pstore non-fatal" || true
+
+      - name: Build boot.img
+        run: |
+          set -euo pipefail
+          nix build -L --accept-flake-config \
+            --override-input uboot-src "git+file:///tmp/u-boot" \
+            .#boot --print-out-paths | tee /tmp/boot-path
+          mkdir -p dist
+          cp -v "$(cat /tmp/boot-path)/boot.img" dist/
+          echo "----- 产物 -----"
+          ls -lh dist
+          # 必须是 96 MiB (0x6000000)，否则与 boot_a 分区不符
+          test "$(stat -c %s dist/boot.img)" = "100663296" && echo "boot.img 大小正确 (96 MiB)"
+          sha256sum dist/*
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: uboot-boot-img
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
