@@ -27,27 +27,48 @@ jobs:
           set -euo pipefail
           git clone --depth 1 -b alphaplus-v2026.10 https://github.com/YUeH885/u-boot.git /tmp/u-boot
           cd /tmp/u-boot
+          python3 - <<'PY'
+          import re
+          import pathlib
 
-          # 1) /boot 指向闲置的 product_b（ABL 槽位固定在 a，product_b 不会被 Android 使用）
-          sed -i 's|part number scsi 0 product_a part_num|part number scsi 0 product_b part_num|' board/qualcomm/lm-g820n.env
+          p = pathlib.Path('board/qualcomm/lm-g820n.env')
+          s = p.read_text()
+          orig = s
 
-          # 2) restore_pstore 读 pstore 失败时不再阻断引导（&& -> ;）
-          sed -i 's|&& run restore_pstore && \\|; run restore_pstore; \\|' board/qualcomm/lm-g820n.env
+          # 1) /boot 指向闲置的 product_b
+          s = s.replace('part number scsi 0 product_a part_num',
+                        'part number scsi 0 product_b part_num')
 
-          echo "----- 改后的 env -----"
-          grep -n -A2 '^restore_pstore' board/qualcomm/lm-g820n.env
-          echo "-----"
-          grep -n -A1 '^prepare_linux_ufs' board/qualcomm/lm-g820n.env
-          echo "----- 校验 -----"
-          # product_a 必须彻底消失
-          test "$(grep -c 'product_a' board/qualcomm/lm-g820n.env || true)" = "0" && echo "OK: product_a 已无残留"
-          # prepare_linux_ufs 里不能再有 && run restore_pstore &&
-          ! grep -q '&& run restore_pstore &&' board/qualcomm/lm-g820n.env && echo "OK: restore_pstore 不再阻断引导"
+          # 2) prepare_linux_ufs 重写：去掉 restore_pstore（那 1 MiB 读稳定报 OCS），并加分步打点
+          new_prep = ('prepare_linux_ufs=echo =A-scan=; scsi scan; echo =B-dev=; scsi dev 0; '
+                      'echo =C-part=; part number scsi 0 product_b part_num; '
+                      'echo =D-partnum=${part_num}=')
+          s, n1 = re.subn(r'prepare_linux_ufs=.*?(?=\nboot_linux_ufs=)', new_prep, s, flags=re.S)
 
+          # 3) boot_linux_ufs 重写：打点 + 打印 sysboot 返回码
+          new_boot = ('boot_linux_ufs=run prepare_linux_ufs && echo =E-sysboot= && '
+                      'sysboot scsi 0:${part_num} any ${scriptaddr} /extlinux/extlinux.conf; '
+                      'echo =F-ret=$?=')
+          s, n2 = re.subn(r'boot_linux_ufs=.*?(?=\nbootcmd=)', new_boot, s, flags=re.S)
+
+          assert n1 == 1, 'prepare_linux_ufs replace count=%d' % n1
+          assert n2 == 1, 'boot_linux_ufs replace count=%d' % n2
+          assert s != orig, 'nothing changed'
+
+          p.write_text(s)
+
+          print('---- patched lines ----')
+          for line in s.splitlines():
+              if line.startswith('prepare_linux_ufs=') or line.startswith('boot_linux_ufs='):
+                  print(line)
+          print('---- checks ----')
+          print('product_a remaining:', s.count('product_a'))
+          print('restore_pstore still in prepare:', 'restore_pstore' in new_prep)
+          PY
           git config user.email "ci@local"
           git config user.name "ci"
           git add -A
-          git commit -m "env: product_b + restore_pstore non-fatal" || true
+          git commit -m "env: product_b + drop restore_pstore + step markers" || true
 
       - name: Build boot.img
         run: |
@@ -57,10 +78,9 @@ jobs:
             .#boot --print-out-paths | tee /tmp/boot-path
           mkdir -p dist
           cp -v "$(cat /tmp/boot-path)/boot.img" dist/
-          echo "----- 产物 -----"
+          echo "----- dist -----"
           ls -lh dist
-          # 必须是 96 MiB (0x6000000)，否则与 boot_a 分区不符
-          test "$(stat -c %s dist/boot.img)" = "100663296" && echo "boot.img 大小正确 (96 MiB)"
+          test "$(stat -c %s dist/boot.img)" = "100663296" && echo "boot.img size OK (96 MiB)"
           sha256sum dist/*
 
       - name: Upload artifacts
