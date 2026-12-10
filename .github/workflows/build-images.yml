@@ -1,0 +1,106 @@
+name: build-images
+
+# 在 fork 里手动触发：Actions -> build-images -> Run workflow
+on:
+  workflow_dispatch:
+    inputs:
+      rootfs_size:
+        description: 'rootfs 镜像尺寸（必须 <= linux 分区容量；分区是 16 GiB，用 15G 留余量）'
+        required: true
+        default: '15G'
+
+jobs:
+  build:
+    # 必须 arm64 原生 runner：这样能命中上游的 aarch64 R2 缓存，否则等于全量编译内核+KDE
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v30
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+
+      - name: Patch repo (boot 分区 + rootfs 尺寸)
+        run: |
+          set -euo pipefail
+          # 1) /boot 改到闲置的 product_b（ABL 槽位固定在 a，product_b 永远不会被 Android 使用）
+          sed -i 's|/dev/disk/by-partlabel/product_a|/dev/disk/by-partlabel/product_b|g' nixos/modules/system/boot.nix
+          # 2) rootfs 尺寸 64G -> 输入值
+          sed -i "s|truncate -s 64G rootfs.f2fs|truncate -s ${{ inputs.rootfs_size }} rootfs.f2fs|" flake.nix
+          echo "----- diff -----"
+          git diff
+          echo "----- 确认 -----"
+          grep -n 'by-partlabel' nixos/modules/system/boot.nix
+          grep -n 'truncate -s' flake.nix
+
+      - name: Patch u-boot env (product_a -> product_b)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 -b alphaplus-v2026.10 https://github.com/YUeH885/u-boot.git /tmp/u-boot
+          cd /tmp/u-boot
+          sed -i 's|part number scsi 0 product_a part_num|part number scsi 0 product_b part_num|' board/qualcomm/lm-g820n.env
+          echo "----- 改后 -----"
+          grep -n 'product_' board/qualcomm/lm-g820n.env
+          git config user.email "ci@local"
+          git config user.name "ci"
+          git add -A
+          git commit -m "env: read /boot from product_b" || true
+
+      - name: Build boot.img
+        run: |
+          set -euo pipefail
+          nix build -L --accept-flake-config \
+            --override-input uboot-src "git+file:///tmp/u-boot" \
+            .#boot --print-out-paths | tee /tmp/boot-path
+          ls -lR "$(cat /tmp/boot-path)"
+
+      - name: Build rootfs images
+        run: |
+          set -euo pipefail
+          nix build -L --accept-flake-config \
+            --override-input uboot-src "git+file:///tmp/u-boot" \
+            .#rootfs --print-out-paths | tee /tmp/root-path
+          ls -l "$(cat /tmp/root-path)"
+
+      - name: Collect
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp -v "$(cat /tmp/boot-path)/boot.img" dist/
+          cp -v "$(cat /tmp/root-path)/boot.ext4" dist/
+          cp -v "$(cat /tmp/root-path)/rootfs.f2fs" dist/
+          echo "----- 产物 -----"
+          ls -lh dist
+          echo "----- 校验 -----"
+          # boot.img 必须是 96 MiB (0x6000000)，否则与 boot 分区不符
+          test "$(stat -c %s dist/boot.img)" = "100663296" && echo "boot.img 大小正确 (96 MiB)"
+          # 记录稀疏镜像的真实尺寸
+          du -h --apparent-size dist/*.ext4 dist/*.f2fs
+          sha256sum dist/*
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: alphaplus-images
+          path: dist/
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 7
+
+      - name: Save build patch for traceability
+        if: always()
+        run: git diff > build.patch || true
+
+      - name: Upload patch
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-patch
+          path: build.patch
+          if-no-files-found: ignore
