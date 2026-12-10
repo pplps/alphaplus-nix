@@ -39,17 +39,18 @@ jobs:
           s = s.replace('part number scsi 0 product_a part_num',
                         'part number scsi 0 product_b part_num')
 
-          # 2) prepare_linux_ufs 重写：去掉 restore_pstore（那 1 MiB 读稳定报 OCS），并加分步打点
-          new_prep = ('prepare_linux_ufs=echo =A-scan=; scsi scan; echo =B-part=; '
-                      'part number scsi 0 product_b pn; echo =C-pn=${pn}=')
+          # 2) prepare_linux_ufs：去掉 restore_pstore（那 1 MiB 读稳定报 OCS），改成打印 U-Boot 眼里的分区表
+          new_prep = ('prepare_linux_ufs=echo =A-scan=; scsi scan; echo =B-list=; '
+                      'part list scsi 0; echo =C-start=; part start scsi 0 product_b lba; '
+                      'echo =D-lba=${lba}=; part size scsi 0 product_b sz; echo =E-sz=${sz}=')
           s, n1 = re.subn(r'prepare_linux_ufs=.*?(?=\nboot_linux_ufs=)', new_prep, s, flags=re.S)
 
-          # 3) boot_linux_ufs 重写：sysboot 只认十进制分区号（part number 返回 0x1b 会被拒），
-          #    product_b 在 GPT 里是 27 号，直接写死；前面先用 ext4ls 探测读盘是否正常。
-          new_boot = ('boot_linux_ufs=run prepare_linux_ufs && echo =D-ls= && '
-                      'ext4ls scsi 0:27 /extlinux; echo =E-lsret=$?= && '
-                      'sysboot scsi 0:27 any ${scriptaddr} /extlinux/extlinux.conf; '
-                      'echo =F-sysret=$?=')
+          # 3) boot_linux_ufs：全部分号用 ';' 串，保证每个打点都会打印。
+          #    ext4 根目录 / extlinux 目录 / 同盘 FAT32(mindowsesp=32) 三次 ls 做对照。
+          new_boot = ('boot_linux_ufs=run prepare_linux_ufs; echo =G=; '
+                      'ls scsi 0:27 /; echo =H-lsroot=$?=; '
+                      'ls scsi 0:27 /extlinux; echo =I-lsext=$?=; '
+                      'ls scsi 0:32 /; echo =J-lsfat=$?=')
           s, n2 = re.subn(r'boot_linux_ufs=.*?(?=\nbootcmd=)', new_boot, s, flags=re.S)
 
           assert n1 == 1, 'prepare_linux_ufs replace count=%d' % n1
@@ -65,9 +66,11 @@ jobs:
           print('---- checks ----')
           print('product_a remaining:', s.count('product_a'))
           print('restore_pstore still in prepare:', 'restore_pstore' in new_prep)
-          print('sysboot uses decimal part 27:', 'sysboot scsi 0:27' in new_boot)
-          assert 'sysboot scsi 0:27' in new_boot
-          assert 'ext4ls scsi 0:27' in new_boot
+          print('ext4 root probe:', 'ls scsi 0:27 /' in new_boot)
+          print('fat32 control probe:', 'ls scsi 0:32 /' in new_boot)
+          assert 'ls scsi 0:27 /' in new_boot
+          assert 'ls scsi 0:32 /' in new_boot
+          assert 'part list scsi 0' in new_prep
           PY
           git config user.email "ci@local"
           git config user.name "ci"
