@@ -1,0 +1,221 @@
+name: Build flashable images
+
+# Produces the three images documented in docs/build.md:
+#   boot.img    -> fastboot flash boot_a     (U-Boot + empty ramdisk + base.dtb)
+#   boot.ext4   -> fastboot flash product_a   (2 GiB ext4 /boot, sparse)
+#   rootfs.f2fs -> fastboot flash linux       (64 GiB F2FS /, sparse)
+#
+# Upstream ci.yml only builds the system toplevel + uboot + boot, so the two
+# rootfs images never left CI before. This workflow adds them and publishes
+# everything as artifacts.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "要构建的镜像"
+        type: choice
+        options: [all, boot, rootfs]
+        default: all
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: images-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # Public binary cache from the upstream project. Hits here are what make an
+  # image build affordable at all: without it the kernel + Plasma 6 closure has
+  # to be compiled from scratch on a 4-core runner.
+  CACHE_URL: https://alphaplus-nix.hwrng.dev
+  CACHE_KEY: alphaplus-cache-1:vEKvOaAhSomjA2SE/+8LgiNcai6j+fl8YvKeOUwIB8M=
+
+jobs:
+  boot:
+    name: boot.img (U-Boot)
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'boot'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            connect-timeout = 10
+            fallback = true
+            auto-optimise-store = true
+            extra-substituters = https://alphaplus-nix.hwrng.dev
+            extra-trusted-public-keys = alphaplus-cache-1:vEKvOaAhSomjA2SE/+8LgiNcai6j+fl8YvKeOUwIB8M=
+
+      - name: Build boot.img
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          echo "disk before: $(df -h / | tail -1)"
+          p=$(nix build --no-link --print-out-paths \
+                --option extra-platforms "" --option builders "" \
+                --accept-flake-config ".#boot")
+          echo "out path: $p"
+          cp -L "$p/boot.img" out/boot.img
+          ls -l out
+
+      - name: Verify boot.img
+        run: |
+          set -euo pipefail
+          # 96 MiB is the exact boot_a size on LM-G820N/LM-G820QM (0x6000000).
+          size=$(stat -c %s out/boot.img)
+          echo "boot.img size: $size"
+          [[ "$size" -le 100663296 ]] || { echo "::error::boot.img exceeds boot_a (100663296 bytes)"; exit 1; }
+          sha256sum out/boot.img | tee out/boot.img.sha256
+
+      - name: Upload boot.img
+        uses: actions/upload-artifact@v7
+        with:
+          name: boot-img
+          path: out/boot.img
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Summary
+        run: |
+          {
+            echo "### boot.img"
+            echo ""
+            echo '```'
+            cat out/boot.img.sha256
+            ls -l out/boot.img
+            echo '```'
+            echo "刷写: \`fastboot flash boot_a boot.img\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  rootfs:
+    name: boot.ext4 + rootfs.f2fs
+    # 只在手动触发时构建：rootfs 需要全量闭包 + 64 GiB 稀疏镜像，跑一次很贵。
+    if: github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'rootfs')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # A standard arm64 runner ships ~14 GiB free. The image build needs the
+      # full NixOS closure twice (store + a copy inside the image) plus a 64 GiB
+      # sparse F2FS and a 2 GiB ext4, so reclaim everything we can first.
+      - name: Reclaim disk space
+        run: |
+          set -x
+          df -h /
+          sudo rm -rf /opt/hostedtoolcache || true
+          sudo rm -rf /usr/local/lib/android || true
+          sudo rm -rf /usr/share/dotnet || true
+          sudo rm -rf /opt/ghc /usr/local/.ghcup || true
+          sudo rm -rf /usr/local/share/boost || true
+          sudo rm -rf /usr/local/share/powershell || true
+          sudo rm -rf /opt/az || true
+          sudo rm -rf /usr/local/lib/node_modules || true
+          sudo apt-get -y clean || true
+          sudo docker image prune -a -f || true
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile /swapfile || true
+          sudo rm -rf /tmp/* || true
+          df -h /
+          df -i /
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            connect-timeout = 10
+            fallback = true
+            auto-optimise-store = true
+            max-jobs = auto
+            extra-substituters = https://alphaplus-nix.hwrng.dev
+            extra-trusted-public-keys = alphaplus-cache-1:vEKvOaAhSomjA2SE/+8LgiNcai6j+fl8YvKeOUwIB8M=
+
+      - name: Evaluate configuration
+        run: |
+          set -euo pipefail
+          nix eval --raw --option extra-platforms "" \
+            ".#nixosConfigurations.alphaplus.config.system.build.toplevel.drvPath" \
+            --accept-flake-config > /dev/null
+          echo "evaluation ok"
+
+      - name: Build boot.ext4 and rootfs.f2fs
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          p=$(nix build --no-link --print-out-paths \
+                --option extra-platforms "" --option builders "" \
+                --accept-flake-config ".#rootfs")
+          echo "out path: $p"
+          cp -L "$p/boot.ext4" out/boot.ext4
+          cp -L "$p/rootfs.f2fs" out/rootfs.f2fs
+          echo "store size: $(du -sh /nix/store | cut -f1)"
+          ls -l out
+          df -h /
+
+      - name: Verify sparse images
+        run: |
+          set -euo pipefail
+          python3 tools/ci/verify-sparse.py out/boot.ext4 2147483648
+          python3 tools/ci/verify-sparse.py out/rootfs.f2fs 68719476736
+
+      - name: Checksum and split for artifact upload
+        run: |
+          set -euo pipefail
+          cd out
+          sha256sum boot.ext4 rootfs.f2fs | tee SHA256SUMS
+          # GitHub 单文件/单 artifact 有大小上限，超过 1900 MiB 的按块切分。
+          for f in boot.ext4 rootfs.f2fs; do
+            if [[ $(stat -c %s "$f") -gt $((1900*1024*1024)) ]]; then
+              split -b 1900M -d -a 2 "$f" "$f.part"
+              rm -f "$f"
+            fi
+          done
+          ls -l
+          {
+            echo "分块文件请按顺序合并："
+            echo '```'
+            echo 'cat boot.ext4.part* > boot.ext4'
+            echo 'cat rootfs.f2fs.part* > rootfs.f2fs'
+            echo 'sha256sum -c SHA256SUMS'
+            echo '```'
+          } > PARTS-README.txt
+
+      - name: Upload images
+        uses: actions/upload-artifact@v7
+        with:
+          name: alphaplus-images
+          path: out/*
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Summary
+        run: |
+          {
+            echo "### 镜像产物"
+            echo ""
+            echo '```'
+            cat out/SHA256SUMS || true
+            ls -l out || true
+            echo '```'
+            echo "刷写: \`fastboot flash product_a boot.ext4\` / \`fastboot flash linux rootfs.f2fs\`"
+          } >> "$GITHUB_STEP_SUMMARY"
