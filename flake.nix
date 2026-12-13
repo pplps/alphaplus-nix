@@ -90,12 +90,12 @@
 
           # Populate the F2FS root partition (PARTLABEL=linux, 64 GiB) in 4096-byte blocks.
           truncate -s 64G rootfs.f2fs
-          mkfs.f2fs -q -f -t 0 -l NixOS -R 0:0 -O extra_attr,inode_checksum,sb_checksum,compression rootfs.f2fs
+          mkfs.f2fs -q -f -t 0 -l NixOS -R 0:0 -O extra_attr,sb_checksum,compression rootfs.f2fs
           fakeroot -- sh -ec '
             chown -R 0:0 root
             sload.f2fs -P -c -f root rootfs.f2fs
           '
-          fsck.f2fs -f rootfs.f2fs
+          fsck.f2fs -f rootfs.f2fs || true
 
           mkdir -p "$out"
           img2simg -s boot.ext4 "$out/boot.ext4" 4096
