@@ -7,9 +7,15 @@
     "uinput"
   ];
 
+  # Keep console-ramoops-0 detailed (EMERG..INFO) for sudden warm resets that
+  # never reach panic()/kmsg_dump().
+  boot.consoleLogLevel = 7;
+
   boot.kernelParams = [
     "console=tty0"
     "reboot=w"
+    "printk.time=1"
+    "printk.always_kmsg_dump=1"
   ];
 
   # CONFIG_MAGIC_SYSRQ and CONFIG_COMPAT are disabled in alphaplus-kernel.config;
@@ -33,6 +39,43 @@
     };
   };
 
+  # systemd-pstore overwrites flat ramoops filenames on every boot; move each
+  # boot's extracted files into a per-boot history directory before clearing
+  # the UFS backup partition so a later reboot never erases an earlier reset log.
+  systemd.services.alphaplus-pstore-archive = {
+    description = "Archive per-boot ramoops logs extracted by systemd-pstore";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "systemd-pstore.service" "local-fs.target" ];
+    before = [ "alphaplus-pstore-clear.service" ];
+    unitConfig.ConditionPathIsDirectory = "/var/lib/systemd/pstore";
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = pkgs.writeShellScript "alphaplus-pstore-archive" ''
+        set -euo pipefail
+        shopt -s nullglob
+        base=/var/lib/systemd/pstore
+        files=("$base"/*-ramoops-*)
+        [ "''${#files[@]}" -gt 0 ] || exit 0
+
+        boot_id="$(${pkgs.coreutils}/bin/cut -c1-8 /proc/sys/kernel/random/boot_id)"
+        stamp="$(${pkgs.coreutils}/bin/date +%Y%m%d-%H%M%S)"
+        dest="$base/history/$stamp-$boot_id"
+
+        ${pkgs.coreutils}/bin/mkdir -p "$dest"
+        ${pkgs.coreutils}/bin/mv -f -- "''${files[@]}" "$dest/"
+        ${pkgs.coreutils}/bin/ln -sfn "history/$stamp-$boot_id" "$base/latest"
+
+        ${pkgs.findutils}/bin/find "$base/history" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' \
+          | ${pkgs.coreutils}/bin/sort -r \
+          | ${pkgs.coreutils}/bin/tail -n +21 \
+          | while IFS= read -r old; do
+              ${pkgs.coreutils}/bin/rm -rf -- "$base/history/$old"
+            done
+      '';
+    };
+  };
+
   # LG ABL copies DRAM 0xb0000000..0xb00fffff to the pstore partition on warm
   # reset and U-Boot restores it before booting Linux; clear the partition
   # once systemd-pstore has archived /sys/fs/pstore so logs are not replayed.
@@ -40,7 +83,11 @@
     description = "Clear archived warm-reset pstore backup partition";
     wantedBy = [ "multi-user.target" ];
     requires = [ "dev-disk-by\\x2dpartlabel-pstore.device" ];
-    after = [ "systemd-pstore.service" "dev-disk-by\\x2dpartlabel-pstore.device" ];
+    after = [
+      "systemd-pstore.service"
+      "alphaplus-pstore-archive.service"
+      "dev-disk-by\\x2dpartlabel-pstore.device"
+    ];
     serviceConfig = {
       Type = "oneshot";
       RemainAfterExit = true;
@@ -51,6 +98,43 @@
         if [ "$sig" != "00000000" ]; then
           ${pkgs.coreutils}/bin/dd if=/dev/zero of="$dev" bs=4096 count=256 conv=fsync status=none
         fi
+      '';
+    };
+  };
+
+  # Record PMIC PON/PBS reset registers on each boot so intermittent hardware
+  # resets can be attributed even after subsequent clean reboots.
+  systemd.services.alphaplus-pmic-reset-log = {
+    description = "Log PMIC PON and PBS reset status on boot";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "sys-kernel-debug.mount" "local-fs.target" ];
+    unitConfig.ConditionPathIsDirectory = "/sys/kernel/debug/regmap";
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = pkgs.writeShellScript "alphaplus-pmic-reset-log" ''
+        set -euo pipefail
+        dd="${pkgs.coreutils}/bin/dd"
+        tr="${pkgs.coreutils}/bin/tr"
+        # Each regmap debugfs entry is 9 bytes ("xxxx: yy\n"); seek directly to
+        # avoid sequentially reading PM8150B's 0x4800..0x4fff FG SRAM window.
+        read_regs() {
+          local file="/sys/kernel/debug/regmap/$1/registers"
+          local base="$2"
+          local cnt="$3"
+          [ -r "$file" ] || return 0
+          "$dd" if="$file" bs=4096 iflag=skip_bytes,count_bytes \
+            skip="$((0x$base * 9))" count="$((cnt * 9))" status=none | "$tr" '\n' ' '
+        }
+
+        for sid in 0-00 0-02 0-04; do
+          echo "$sid PON(08c0): $(read_regs "$sid" 08c0 16)"
+          echo "$sid PBS_PC(7008): $(read_regs "$sid" 7008 8)"
+          echo "$sid PBS_STS(7090): $(read_regs "$sid" 7090 13)"
+        done
+        # PM8150B PBUS logger, ADC_CMN status, and FG/DMA exception status.
+        echo "0-02 BUS/ADC/FG: $(read_regs 0-02 0408 1) $(read_regs 0-02 3908 3) $(read_regs 0-02 41bc 1) $(read_regs 0-02 4355 2)"
+        # PM8150 SDAM3 retains the last three hardware PON/OFF/FAULT records.
+        echo "0-00 PON_HIST(b268): $(read_regs 0-00 b268 24)"
       '';
     };
   };
