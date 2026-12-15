@@ -3,27 +3,27 @@
     "linux-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1797138036,
-        "narHash": "sha256-qwjBjak15UiJ1rYuLHTKmohQi09EEk5580EaCFS+rcU=",
+        "lastModified": 1797274855,
+        "narHash": "sha256-MK/3ZfT75Bm8ujvyfn03FKDybmXnQzIhytOwYdplyw8=",
         "owner": "YUeH885",
         "repo": "linux",
-        "rev": "0389edc86ddd1cff4203f4b5911f1e97974b42af",
+        "rev": "a67b8056e69260a2c128795d50b3fc6f5cffd3bb",
         "type": "github"
       },
       "original": {
         "owner": "YUeH885",
-        "ref": "alphaplus-7.3.y",
+        "ref": "alphaplus-7.4.y",
         "repo": "linux",
         "type": "github"
       }
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1796087880,
-        "narHash": "sha256-P2MPChVGraSc3Lt8RCUpTwu07reSinLxqmVV/rzq2io=",
+        "lastModified": 1796840808,
+        "narHash": "sha256-CiN1yJeCXmymj87irCF6TEvUCqZU7dRwN0C91bQ5t/Y=",
         "owner": "nixos",
         "repo": "nixpkgs",
-        "rev": "c555305170f8bdcc9d420912c04cdf3d6d61d08c",
+        "rev": "a349d4b3ce421fa2a68b233bf13609665ebf0884",
         "type": "github"
       },
       "original": {
