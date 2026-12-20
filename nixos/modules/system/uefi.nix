@@ -8,6 +8,7 @@ let
       pkgs.util-linux
       pkgs.gawk
       pkgs.gnugrep
+      pkgs.gnused
       pkgs.findutils
     ]}
     exec ${pkgs.bash}/bin/bash ${../../files/uefi/alphaplus-esp-sync.sh}
