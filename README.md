@@ -25,6 +25,8 @@ LG G8 ThinQ（`LM-G820N`，Qualcomm SM8150 / `alphaplus` 韩版）的 NixOS Flak
 
 首次安装按刷写指南安装 U-Boot，并从 Android 的 `userdata` 尾部划出 64 GiB 的 `linux` 分区。 [分区教程](docs/flashing-and-recovery.md#从-userdata-划出-linux-分区)
 
+如需改用 UEFI 启动（Mu UEFI + GRUB，`boot_a` 刷 Mu UEFI、新增 1 GiB `esp` 分区，系统侧自动生成 `grub.cfg`），见 [UEFI 启动](docs/install-uefi.md)。
+
 ```bash
 # 1. 构建可刷写镜像（dist/boot.img、dist/boot.ext4、dist/rootfs.f2fs）
 tools/build-images.sh

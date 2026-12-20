@@ -23,6 +23,7 @@ in
     ./users.nix
     ./network.nix
     ./rtc.nix
+    ./uefi.nix
   ];
 
   time.timeZone = "Asia/Shanghai";
