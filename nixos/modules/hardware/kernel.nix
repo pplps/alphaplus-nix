@@ -88,6 +88,9 @@
       "alphaplus-pstore-archive.service"
       "dev-disk-by\\x2dpartlabel-pstore.device"
     ];
+    # 调试开关：/var/lib/alphaplus-keep-pstore 存在时跳过清零，
+    # 保留 ABL 备份到 pstore 分区的 1 MiB 供事后分析（UEFI 启动链下 U-Boot 不会回搬）。
+    unitConfig.ConditionPathExists = "!/var/lib/alphaplus-keep-pstore";
     serviceConfig = {
       Type = "oneshot";
       RemainAfterExit = true;
